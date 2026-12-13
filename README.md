@@ -32,10 +32,11 @@ loss   = mse(rul, true_rul)
 | Step | What is done | Why |
 |---|---|---|
 | Columns | `unit, cycle, setting_1..3, sensor_1..21`; empty trailing columns dropped | files are space separated with trailing spaces |
-| Constant sensors | detected from training data (std = 0): sensors 1, 5, 10, 16, 18, 19 dropped | they carry no information |
+| Row order | rows sorted by unit and numeric cycle; duplicate (unit, cycle) rows and gaps in a unit's cycles are rejected (no filling) | windows must be in time order, one row per cycle |
+| Constant sensors | detected from the 80 training engines only (std = 0): sensors 1, 5, 10, 16, 18, 19 dropped | they carry no information; validation engines are not looked at |
 | Validation split | 20 of 100 training **engines** held out (by engine, not by row); overlap printed and asserted to be none | splitting rows would leak an engine's future into training |
 | Scaling | min-max scaler fitted on the 80 training engines only, then applied to validation and test | no test statistics leak into training |
-| Test input | only the **last** 30-cycle window of each test engine; exactly 100 predictions (asserted) | that is the point at which the true RUL is given |
+| Test input | only the **last** 30-cycle window of each test engine; exactly 100 predictions, test units checked to be 1..100 in the order of `RUL_FD001.txt` | that is the point at which the true RUL is given |
 
 The operating settings are not used: FD001 has a single operating condition.
 
@@ -83,16 +84,43 @@ python -m venv .venv
 
 macOS / Linux: same steps with `.venv/bin/python`.
 
-Get the data first (dataset 6 of the NASA Prognostics Center of Excellence Data Set Repository):
+Get the data first (dataset 6 of the NASA Prognostics Center of Excellence Data Set Repository). The NASA open-data copy is
 
 ```powershell
-curl.exe -L -o data\cmapss.zip "https://phm-datasets.s3.amazonaws.com/NASA/6.+Turbofan+Engine+Degradation+Simulation+Data+Set.zip"
+curl.exe -L --fail -o data\cmapss.zip "https://data.nasa.gov/docs/legacy/CMAPSSData.zip"
+```
+
+The earlier S3 link (`https://phm-datasets.s3.amazonaws.com/NASA/6.+Turbofan+Engine+Degradation+Simulation+Data+Set.zip`) returned an AccessDenied XML page on 13 Dec 2026. The data.nasa.gov link above did not return a file in an automated check that day either. A failed download can still write an HTML or XML page under the `.zip` name, so check the file before unzipping:
+
+```powershell
+.\.venv\Scripts\python.exe -c "import utils; utils.check_cmapss_zip('data/cmapss.zip'); print('zip OK')"
 ```
 
 Unzip it into `data/`, then unzip the inner `CMAPSSData.zip` too. `train.py` searches `data/`
 for `train_FD001.txt`, `test_FD001.txt` and `RUL_FD001.txt`.
 
-Outputs in `outputs/`: `metrics.json` (RMSE, engine split, features, training history),
+**Archive checksums (local copy, checked 13 Dec 2026).** These identify the files used for the results here; they say nothing about whether the download links currently work.
+
+| File | SHA-256 |
+|---|---|
+| inner `CMAPSSData.zip` | `74bef434a34db25c7bf72e668ea4cd52afe5f2cf8e44367c55a82bfd91a5a34f` |
+| outer download (`data/cmapss.zip`) | `c9c5dec12a945a82e8bb4446589d7fb3cc057b5e5d81fa1a12e25ee9912ad3b2` |
+
+### Input checks
+
+Before any scaling or training, `train.py` stops with a message naming the file, engine, cycle and column if it finds:
+
+- an engine id that is not a positive integer;
+- a cycle that is not an integer, is repeated or leaves a gap;
+- a setting or sensor value that is missing, not a number, or infinite;
+- a column count that is not 26;
+- an RUL file value that is not a finite, non-negative whole number.
+
+Values are never imputed. The scaler and the window builder refuse non-finite values too.
+
+Training stops on a non-finite loss, validation error or prediction, and when no epoch gives a valid checkpoint. Outputs are written to a staging folder and replace those in `--out` only after a complete run, so a failed run leaves an earlier model and its metrics untouched.
+
+Outputs in `outputs/` (or `--out DIR`): `metrics.json` (RMSE, engine split, features, row and engine counts, training history), `test_predictions.csv` (per test engine: true RUL, prediction, signed error = predicted − true, so positive means late), `test_error_summary.json` (MAE, bias, error percentiles, counts beyond ±20 cycles, errors by true-RUL band),
 `pred_vs_true.png`, `engine_49_trajectory.png`, `train_log.txt`. Model weights (`lstm_rul.pt`)
 are written locally but not committed.
 
