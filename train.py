@@ -43,10 +43,11 @@ def pick_device():
 
 @torch.no_grad()
 def predict(model, x, device, batch=1024):
+    """Predicted RUL in cycles (the network itself outputs RUL / RUL_CAP)."""
     model.eval()
     preds = [model(torch.from_numpy(x[i:i + batch]).to(device)).cpu().numpy()
              for i in range(0, len(x), batch)]
-    out = np.concatenate(preds)
+    out = np.concatenate(preds) * U.RUL_CAP
     if not np.isfinite(out).all():
         raise FloatingPointError(f"model produced {int((~np.isfinite(out)).sum())} non-finite predictions")
     return out
@@ -54,7 +55,10 @@ def predict(model, x, device, batch=1024):
 
 def fit(model, loader, x_va, y_va, device, epochs, patience, n_train):
     """Adam training with early stopping on validation RMSE. Stops with an error on a non-finite
-    loss or validation RMSE, and if no epoch produced a valid checkpoint."""
+    loss or validation RMSE, and if no epoch produced a valid checkpoint.
+
+    The network is trained on RUL / RUL_CAP, so targets are 0 to 1. Trained on raw cycles, its output
+    starts near 0 and some seeds never got past predicting the mean RUL for every engine."""
     opt = torch.optim.Adam(model.parameters(), lr=1e-3)
     loss_fn = nn.MSELoss()
     best, best_state, wait, history = float("inf"), None, 0, []
@@ -64,14 +68,14 @@ def fit(model, loader, x_va, y_va, device, epochs, patience, n_train):
         for xb, yb in loader:
             xb, yb = xb.to(device), yb.to(device)
             opt.zero_grad()
-            loss = loss_fn(model(xb), yb)
+            loss = loss_fn(model(xb), yb / U.RUL_CAP)
             if not torch.isfinite(loss):
                 raise FloatingPointError(f"non-finite training loss in epoch {epoch}; no model saved")
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
             total += loss.item() * len(xb)
-        train_rmse = (total / n_train) ** 0.5
+        train_rmse = (total / n_train) ** 0.5 * U.RUL_CAP
         val_rmse = U.rmse(predict(model, x_va, device), y_va)
         if not (np.isfinite(train_rmse) and np.isfinite(val_rmse)):
             raise FloatingPointError(f"non-finite RMSE in epoch {epoch} (train {train_rmse}, val {val_rmse}); no model saved")
@@ -90,23 +94,9 @@ def fit(model, loader, x_va, y_va, device, epochs, patience, n_train):
     return best, best_state, history
 
 
-def main(argv=None):
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--data", default="data")
-    ap.add_argument("--epochs", type=int, default=80)
-    ap.add_argument("--patience", type=int, default=10)
-    ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--out", default=str(OUT), help="output folder (default outputs)")
-    args = ap.parse_args(argv)
-    out_dir = Path(args.out)
-
-    torch.manual_seed(args.seed)
-    np.random.seed(args.seed)
-    device = pick_device()
-    print(f"Device: {device}")
-
-    # ---- data -------------------------------------------------------------
-    root = Path(args.data)
+def prepare(root, seed):
+    """Load the files, split the engines, scale on the training engines and build the windows."""
+    root = Path(root)
     train_df = U.add_train_rul(U.load_cmapss(U.find_file(root, "train_FD001.txt")))
     test_df = U.load_cmapss(U.find_file(root, "test_FD001.txt"))
     true_rul = U.load_rul(U.find_file(root, "RUL_FD001.txt"))
@@ -117,7 +107,7 @@ def main(argv=None):
     print(f"Rows: train {counts['train_rows']:,}, test {counts['test_rows']:,}; engines: train "
           f"{counts['train_engines']}, test {counts['test_engines']}; RUL file lines {counts['rul_lines']}")
 
-    train_units, val_units = U.split_engines(train_df["unit"].unique(), 0.2, args.seed)
+    train_units, val_units = U.split_engines(train_df["unit"].unique(), 0.2, seed)
     overlap = set(train_units) & set(val_units)
     print(f"Train engines ({len(train_units)}): {train_units}")
     print(f"Validation engines ({len(val_units)}): {val_units}")
@@ -142,6 +132,31 @@ def main(argv=None):
     U.check_test_alignment(test_units, true_rul)          # prediction i belongs to RUL line i
     assert len(x_te) == len(true_rul) == 100, (len(x_te), len(true_rul))
     print(f"Windows: train {x_tr.shape}, val {x_va.shape}, test {x_te.shape}")
+    return {"x_tr": x_tr, "y_tr": y_tr, "x_va": x_va, "y_va": y_va, "x_te": x_te, "true_rul": true_rul,
+            "test_df": test_df, "test_units": test_units, "features": features, "dropped": dropped,
+            "train_units": train_units, "val_units": val_units, "counts": counts}
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data", default="data")
+    ap.add_argument("--epochs", type=int, default=80)
+    ap.add_argument("--patience", type=int, default=10)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--out", default=str(OUT), help="output folder (default outputs)")
+    args = ap.parse_args(argv)
+    out_dir = Path(args.out)
+
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
+    device = pick_device()
+    print(f"Device: {device}")
+
+    # ---- data -------------------------------------------------------------
+    d = prepare(args.data, args.seed)
+    x_tr, y_tr, x_va, y_va, x_te, true_rul = (d[k] for k in ("x_tr", "y_tr", "x_va", "y_va", "x_te", "true_rul"))
+    test_df, test_units, features, dropped = (d[k] for k in ("test_df", "test_units", "features", "dropped"))
+    train_units, val_units, counts = d["train_units"], d["val_units"], d["counts"]
 
     # ---- model ------------------------------------------------------------
     model = RULNet(len(features)).to(device)
@@ -164,9 +179,12 @@ def main(argv=None):
         print(f"\nTest predictions: {len(pred)}")
         print(f"Test RMSE (true RUL from RUL_FD001.txt): {test_rmse:.2f} cycles")
         print(f"Test RMSE (true RUL capped at {U.RUL_CAP}): {test_rmse_capped:.2f} cycles")
+        phm08 = U.phm08_score(pred, true_rul)
+        print(f"PHM08 score (true RUL): {phm08:.1f}")
 
         metrics = {
             "test_rmse": round(test_rmse, 3), "test_rmse_capped_true": round(test_rmse_capped, 3),
+            "phm08_score": round(phm08, 3),
             "best_val_rmse": round(best, 3), "epochs_run": len(history),
             "n_test_engines": int(len(pred)), "features": features, "dropped_constant": dropped,
             "train_engines": train_units, "val_engines": val_units, "seed": args.seed,

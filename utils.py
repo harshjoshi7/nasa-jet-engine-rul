@@ -227,6 +227,13 @@ def rmse(pred, true) -> float:
     return float(np.sqrt(np.mean((pred - true) ** 2)))
 
 
+def phm08_score(pred, true) -> float:
+    """Score of the PHM08 data challenge (Saxena et al., 2008), summed over engines; 0 is perfect.
+    d = predicted - true RUL: exp(-d/13) - 1 when early (d < 0), exp(d/10) - 1 when late."""
+    d = np.asarray(pred, float) - np.asarray(true, float)
+    return float(np.sum(np.exp(np.where(d < 0, -d / 13, d / 10)) - 1))
+
+
 RUL_BANDS = [(0, 25), (25, 50), (50, 75), (75, 100), (100, 125), (125, np.inf)]
 
 
@@ -248,6 +255,7 @@ def error_report(units, pred, true, cap: int = RUL_CAP, late_tol: float = 20.0):
                       "rmse": float(np.sqrt((e ** 2).mean())) if len(e) else None,
                       "mean_error": float(e.mean()) if len(e) else None})
     summary = {"engines": int(len(err)), "rmse": rmse(pred, true), "rmse_vs_capped": rmse(pred, np.minimum(true, cap)),
+               "phm08_score": phm08_score(pred, true),
                "mae": float(np.abs(err).mean()), "mean_error": float(err.mean()),
                f"overestimates_beyond_{late_tol:g}": int((err > late_tol).sum()),
                f"underestimates_beyond_{late_tol:g}": int((err < -late_tol).sum()),
