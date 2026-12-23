@@ -175,3 +175,7 @@ newer versions should work elsewhere.
 
 A. Saxena and K. Goebel (2008). "Turbofan Engine Degradation Simulation Data Set",
 NASA Prognostics Data Repository, NASA Ames Research Center, Moffett Field, CA.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE). It covers the code. NASA's C-MAPSS data, which are not included here, keep their own terms.
